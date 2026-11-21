@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hero Zero Helper (missões + treinos)
 // @namespace    hz-helper
-// @version      1.3
+// @version      1.6
 // @match        https://*.herozerogame.com/*
 // @run-at       document-start
 // @grant        none
@@ -234,7 +234,7 @@
         try {
           const txt = (x.responseType === '' || x.responseType === 'text') ? x.responseText : new TextDecoder().decode(x.response);
           const j = JSON.parse(txt);
-          if (j && j.error === '') { mergeData(j.data); if (x.__hzAction === SHOVEL_ACTION) onShovelClaimed(j.data, true); }
+          if (j && j.error === '') { mergeData(j.data); if (x.__hzAction === SHOVEL_ACTION) onShovelClaimed(j.data, true); if (x.__hzAction === 'claimTrainingStar') dumpStarReward(j.data); }
           else if (j && /NotAuthorized|Session|NotLoggedIn|Logged/i.test(j.error || '')) sessionEvent('o servidor recusou «' + x.__hzAction + '» com ' + j.error);
         } catch (e) { /* respostas não-JSON: ignorar */ }
       });
@@ -243,7 +243,8 @@
       if (typeof body === 'string' && body.includes('action=')) {
         const p = new URLSearchParams(body);
         this.__hzAction = p.get('action');
-        if (/logout|login|register/i.test(this.__hzAction || '')) sessionEvent('o jogo enviou «' + this.__hzAction + '»');
+        if (this.__hzAction === 'startTraining') dumpTrainingOffers();
+        if (/logout/i.test(this.__hzAction || '')) sessionEvent('o jogo enviou «' + this.__hzAction + '»');
         // Logout automático por inatividade (sem clique/tecla real teu nos últimos 15 s)?
         // Não deixar o pedido chegar ao servidor: a sessão continua aberta e o script continua
         // a jogar. Um logout que TU fazes (clicando) passa normalmente.
@@ -518,7 +519,27 @@
 
   const trainingProgress = t => t.needed_energy ? Math.min(100, Math.round(100 * (t.energy || 0) / t.needed_energy)) : 0;
   const claimableStars = t => STAR_THRESHOLDS.filter(p => trainingProgress(t) >= p).length - (t.claimed_stars || 0);
-  const statPointsOf = t => (t.stat_points_star_1 || 0) + (t.stat_points_star_2 || 0) + (t.stat_points_star_3 || 0);
+  // Pontos de um treino (somando as 3 estrelas):
+  //  - fixos: vão para o atributo do treino (stat_points_star_1/2/3)
+  //  - de habilidade: distribuis tu por qualquer atributo ("statPoints" nas recompensas)
+  //  - donuts: recompensa com nome que contenha "premium" ou "donut" (nome exato ainda por confirmar)
+  const starRewards = t => [1, 2, 3].map(i => safeJSON(t['rewards_star_' + i]) || {});
+  const fixedPointsOf = t => (t.stat_points_star_1 || 0) + (t.stat_points_star_2 || 0) + (t.stat_points_star_3 || 0);
+  const freePointsOf = t => starRewards(t).reduce((s, r) => s + (Number(r.statPoints) || 0), 0);
+  const statPointsOf = t => fixedPointsOf(t) + freePointsOf(t);
+  const isDonutKey = k => /premium|donut/i.test(k);
+  const donutsOf = t => starRewards(t).reduce((s, r) => s + Object.entries(r).reduce((a, [k, v]) => a + (isDonutKey(k) ? Number(v) || 0 : 0), 0), 0);
+  // Recompensas que ainda não conheço: avisar uma vez (para descobrir o nome dos donuts)
+  const KNOWN_TRAINING_REWARDS = ['coins', 'xp', 'item', 'statPoints'];
+  function noteUnknownRewards(offers) {
+    STATE.seenRewardKeys = STATE.seenRewardKeys || {};
+    for (const t of offers) for (const r of starRewards(t)) for (const [k, v] of Object.entries(r)) {
+      if (KNOWN_TRAINING_REWARDS.includes(k) || isDonutKey(k) || STATE.seenRewardKeys[k]) continue;
+      STATE.seenRewardKeys[k] = true;
+      log(`Treino: recompensa que não conheço «${k}»=${JSON.stringify(v)} (${STAT_NAMES[t.stat_type] || t.stat_type}, custo ${t.training_cost}). Se forem donuts, diz-me.`);
+    }
+  }
+  const trainingDesc = t => `${STAT_NAMES[t.stat_type] || t.stat_type}, custo ${t.training_cost}, ${fixedPointsOf(t)} fixos + ${freePointsOf(t)} de habilidade` + (donutsOf(t) ? `, 🍩 ${donutsOf(t)} donuts` : '');
 
   async function claimStars() {
     while (STATE.training && claimableStars(STATE.training) > 0) {
@@ -529,20 +550,45 @@
       }
       if (r.error) { log('claimTrainingStar: ' + r.error + (CFG.discardWhenFull ? '' : ' (inventário cheio? liga "descartar item").')); return false; }
       log(`Recompensa ${STATE.training.claimed_stars}/3 do treino recolhida.`);
+      dumpStarReward(r.data);
       await humanPause();
     }
     return true;
+  }
+
+  // Diagnóstico (só com "Registar ações do jogo"): onde estão os pontos fixos e os pontos de habilidade
+  function dumpTrainingOffers(offers) {
+    if (!CFG.debugActions) return;
+    if (!offers) offers = (safeJSON((STATE.character || {}).training_pool) || []).map(id => STATE.trainings[id]).filter(Boolean);
+    log('🔎 ofertas de treino: ' + offers.length);
+    offers.forEach(t => log('🔎 treino ' + (STAT_NAMES[t.stat_type] || t.stat_type) + ' custo ' + t.training_cost + ': ' + JSON.stringify(t).slice(0, 900)));
+  }
+  function dumpStarReward(data) {
+    if (!CFG.debugActions) return;
+    log('🔎 resposta da recompensa: ' + JSON.stringify(data || {}).slice(0, 900));
+    const c = STATE.character || {}, pts = Object.keys(c).filter(k => /stat|point|skill/i.test(k)).map(k => k + '=' + (typeof c[k] === 'object' ? JSON.stringify(c[k]) : c[k]));
+    log('🔎 personagem (atributos/pontos): ' + pts.join(', ').slice(0, 900));
   }
 
   function pickTrainingOffer() {
     const c = STATE.character;
     const ids = safeJSON(c.training_pool) || [];
     let offers = ids.map(id => STATE.trainings[id]).filter(t => t && t.status === 1);
+    dumpTrainingOffers(offers);
+    noteUnknownRewards(offers);
+    // 1) Treinos com donuts: SEMPRE primeiro (mesmo fora do atributo escolhido).
+    //    Mais donuts primeiro; empate: mais pontos por unidade; depois o mais barato.
+    const withDonuts = offers.filter(t => donutsOf(t) > 0);
+    if (withDonuts.length) {
+      withDonuts.sort((a, b) => donutsOf(b) - donutsOf(a) || statPointsOf(b) / b.training_cost - statPointsOf(a) / a.training_cost || a.training_cost - b.training_cost);
+      return withDonuts[0];
+    }
+    // 2) Sem donuts: pontos (fixos + de habilidade) por unidade gasta
     if (CFG.trainingStat !== 'any') offers = offers.filter(t => String(t.stat_type) === String(CFG.trainingStat));
     if (!offers.length) return null;
     if (CFG.trainingPick === 'cheapest')
       offers.sort((a, b) => a.training_cost - b.training_cost || a.duration - b.duration);
-    else // mais pontos de atributo por sessão gasta; desempate: mais barato
+    else // mais pontos (fixos + de habilidade) por unidade gasta; desempate: mais barato
       offers.sort((a, b) => statPointsOf(b) / b.training_cost - statPointsOf(a) / a.training_cost || a.training_cost - b.training_cost);
     return offers[0];
   }
@@ -666,7 +712,7 @@
     if (r.error === 'errStartTrainingDailyLimitReached') { log('Limite diário de treinos atingido.'); return rnd(3600); }
     if (r.error) { log('startTraining: ' + r.error); return rnd(300); }
     STATE.trainingUnitHeld = false; // unidade consumida pelo treino iniciado
-    log(`Treino iniciado: ${STAT_NAMES[offer.stat_type] || offer.stat_type}, custo ${offer.training_cost}, ${statPointsOf(offer)} pontos de atributo possíveis.`);
+    log(`Treino iniciado: ${trainingDesc(offer)}.`);
     return 2;
   }
 
@@ -1007,7 +1053,7 @@
           </select></div>
         <div style="margin:4px 0 0 20px">Escolher:
           <select data-s="trainingPick">
-            <option value="statpoints" ${CFG.trainingPick === 'statpoints' ? 'selected' : ''}>mais pontos por sessão</option>
+            <option value="statpoints" ${CFG.trainingPick === 'statpoints' ? 'selected' : ''}>mais pontos (fixos + habilidade) por unidade</option>
             <option value="cheapest" ${CFG.trainingPick === 'cheapest' ? 'selected' : ''}>mais barato</option>
           </select></div>`)}
 
@@ -1067,7 +1113,7 @@
 
   // O painel já NÃO aparece logo ao carregar: só quando a sessão do jogo for
   // detetada neste frame (ver onSessionDetected). Evita o painel duplicado.
-  console.log('[HZ Helper] à espera da sessão do jogo…'); 
+  console.log('[HZ Helper] à espera da sessão do jogo…');
 
-  window.__hzHelper = { STATE, CFG, api }; // para depuração na consola
+  window.__hzHelper = { STATE, CFG, api, pickTrainingOffer }; // para depuração na consola
 })();
