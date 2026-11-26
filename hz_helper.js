@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hero Zero Helper (missões + treinos)
 // @namespace    hz-helper
-// @version      1.6
+// @version      2.1
 // @match        https://*.herozerogame.com/*
 // @run-at       document-start
 // @grant        none
@@ -55,6 +55,10 @@
     shovels: true,           // recolher as pás grátis da expedição (a cada 3 h)
     shovelLastClaim: 1795046549000, // última recolha conhecida (ms) — a tua de 19/11 às 00:02:29
     shovelTs: null,          // campo de tempo do servidor que diz quando há pás outra vez (aprendido)
+    mole: true,              // recolher as recompensas grátis da toupeira (a cada 3 h)
+    worldboss: true,         // atacar o boss mundial quando aparece
+    moleLastClaim: 1795651291000, // última recolha conhecida (ms) — a tua de 26/11 às 00:01:31
+    moleTs: null,
     debugActions: false,     // registar no log TODAS as ações do jogo (para diagnóstico)
     collapsed: false,        // painel encolhido (cabeçalho + registo)
     stats: { date: '', quests: 0, hideout: 0, trainings: 0, energyBuys: 0 }, // estatísticas do dia
@@ -120,7 +124,7 @@
     const lo = CFG.minDelay, hi = Math.max(CFG.minDelay, CFG.maxDelay);
     let s = lo + (hi - lo) * 0.25 * Math.exp(0.6 * gaussian());
     s = Math.min(hi, Math.max(lo, s));
-    if (CFG.distractions && Math.random() < 0.04) s += 60 + Math.random() * 240;
+    if (CFG.distractions && Math.random() < 0.04 && !(typeof bossActive === 'function' && bossActive())) s += 60 + Math.random() * 240;
     return s;
   }
   const humanPause = () => sleep(1000 * humanDelayS());
@@ -199,7 +203,7 @@
     }
     if (d.hideout_opponent) STATE.hideoutOpponent = d.hideout_opponent;
     if (d.server_time) STATE.timeOffset = d.server_time - Math.floor(Date.now() / 1000);
-    if (CFG.shovelTs) { const f = findTsFields(d).find(x => x.key === CFG.shovelTs.key); if (f) STATE.shovelNextServer = CFG.shovelTs.kind === 'next' ? f.v : f.v + SHOVEL_EVERY_S; }
+    for (const ev of FREE_EVENTS) refreshFreeEventFromServer(ev, d);
   }
 
   // ---------------------------------------------------------------------------
@@ -210,6 +214,7 @@
   // (era isto que fazia aparecer 2 painéis: o script corria na página de fora e na do jogo).
   function onSessionDetected() {
     renderPanel();
+    worldbossLoop();
     log('Sessão do jogo detetada.');
     if (CFG.running && CFG.autoResume) { log('A retomar depois do recarregamento…'); loop(); }
     else CFG.running = false;
@@ -219,8 +224,8 @@
   let lastSessionEventAt = 0;
   function sessionEvent(what, force) {
     if (!force && Date.now() - lastSessionEventAt < 60000) return; lastSessionEventAt = Date.now();
-    const ago = t => t ? Math.round((Date.now() - t) / 60000) + ' min' : 'nunca';
-    log(`🔴 ${what}. Último clique/tecla teu há ${ago(STATE.lastUserInput)}; sessão aberta há ${ago(SCRIPT_START)}.`);
+    const ago = t => t ? 'há ' + Math.round((Date.now() - t) / 60000) + ' min' : 'nunca';
+    log(`🔴 ${what}. Último clique/tecla teu: ${ago(STATE.lastUserInput)}; página aberta ${ago(SCRIPT_START)}.`);
   }
 
   const OrigXHR = window.XMLHttpRequest;
@@ -234,7 +239,8 @@
         try {
           const txt = (x.responseType === '' || x.responseType === 'text') ? x.responseText : new TextDecoder().decode(x.response);
           const j = JSON.parse(txt);
-          if (j && j.error === '') { mergeData(j.data); if (x.__hzAction === SHOVEL_ACTION) onShovelClaimed(j.data, true); if (x.__hzAction === 'claimTrainingStar') dumpStarReward(j.data); }
+          if (x.__hzAction && /Worldboss/.test(x.__hzAction)) logWorldbossReply(x.__hzAction, j, 'jogo');
+          if (j && j.error === '') { mergeData(j.data); maybeResumeAfterSessionPause(); { const ev = FREE_EVENTS.find(e => e.action === x.__hzAction); if (ev) onFreeClaimed(ev, j.data, true); } if (x.__hzAction === 'claimTrainingStar') dumpStarReward(j.data); }
           else if (j && /NotAuthorized|Session|NotLoggedIn|Logged/i.test(j.error || '')) sessionEvent('o servidor recusou «' + x.__hzAction + '» com ' + j.error);
         } catch (e) { /* respostas não-JSON: ignorar */ }
       });
@@ -304,6 +310,11 @@
             STATE.manualHold.hideout = t + MANUAL_HOLD_S;
           }
         }
+        // Boss mundial: o jogo manda sync_worldboss_id nos syncGame enquanto há boss
+        if (this.__hzAction === 'syncGame') onWorldbossSync(Number(p.get('sync_worldboss_id')) || 0);
+        if (/Worldboss/.test(this.__hzAction || '')) {
+          x_wbAction(this.__hzAction, p);
+        }
         if (p.get('user_session_id')) {
           const firstTime = !STATE.base;
           STATE.base = {};
@@ -341,7 +352,11 @@
         continue; // tenta outra vez com a sessão já estabelecida
       }
       if (j.error === '') { mergeData(j.data); STATE.authFails = 0; }
-      else if (/NotAuthorized|SessionInvalid|SessionExpired|NotLoggedIn|InvalidSession/i.test(j.error)) STATE.authFails = (STATE.authFails || 0) + 1;
+      else if (/NotAuthorized|SessionInvalid|SessionExpired|NotLoggedIn|InvalidSession/i.test(j.error)) {
+        STATE.authFails = (STATE.authFails || 0) + 1;
+        STATE.lastAuthError = `«${action}» → ${j.error}`;
+      }
+      if (/Worldboss/.test(action)) logWorldbossReply(action, j, 'script');
       return j;
     }
   }
@@ -349,13 +364,25 @@
   // ---------------------------------------------------------------------------
   // Manter a sessão viva
   // ---------------------------------------------------------------------------
-  // Vigilante: se a sessão caiu (vários pedidos recusados por falta de sessão), parar e avisar.
+  // Vigilante: o servidor recusou 3 pedidos seguidos do script por falta de sessão.
+  // Em vez de parar de vez, PAUSA: assim que um pedido do próprio jogo voltar a funcionar
+  // (mesma sessão ou uma nova), o script retoma sozinho. Se a sessão caiu mesmo, voltas a
+  // entrar no jogo e ele retoma também.
   function maybeReloadOnLogout() {
-    // Se a sessão já caiu, recarregar não adianta (o jogo pede a palavra-passe). Parar e avisar.
     if ((STATE.authFails || 0) < 3) return false;
-    sessionEvent('⚠ A sessão do jogo terminou — é preciso voltar a entrar à mão', true);
-    CFG.running = false; saveCfg(); renderPanel();
-    return true;
+    STATE.sessionPaused = { at: Date.now(), sid: STATE.base && STATE.base.user_session_id };
+    sessionEvent(`⚠ O servidor recusou 3 pedidos seguidos do script (último: ${STATE.lastAuthError || '?'}). Pausa até o jogo voltar a funcionar`, true);
+    status('Em pausa: sessão recusada pelo servidor — retomo sozinho quando o jogo voltar a funcionar.');
+    return true; // sai do ciclo; CFG.running fica ligado para poder retomar
+  }
+  // Chamado quando um pedido do próprio jogo corre bem
+  function maybeResumeAfterSessionPause() {
+    const sp = STATE.sessionPaused;
+    if (!sp) return;
+    STATE.sessionPaused = null; STATE.authFails = 0;
+    const sid = STATE.base && STATE.base.user_session_id, min = Math.round((Date.now() - sp.at) / 60000);
+    log(`✅ O jogo voltou a funcionar ao fim de ${min} min (${sid && sid !== sp.sid ? 'com uma sessão NOVA — o jogo trocou de sessão' : 'com a MESMA sessão — foi uma falha temporária do servidor'}).` + (CFG.running ? ' A retomar.' : ''));
+    if (CFG.running) loop();
   }
   async function loadVouchers() {
     const cid = STATE.character && STATE.character.id;
@@ -465,7 +492,15 @@
       return 1;
     }
 
-    // 2) Escolher a melhor missão
+    // 2) Boss mundial ativo? Não começar missões novas (não dá para fazer as duas coisas).
+    if (bossActive()) {
+      if (!STATE.questsHeldForBoss) { log('Missões em pausa enquanto há boss mundial.'); STATE.questsHeldForBoss = true; }
+      status('Missões em pausa: boss mundial a decorrer.');
+      return 10;
+    }
+    if (STATE.questsHeldForBoss) { log('Boss terminado — missões retomadas.'); STATE.questsHeldForBoss = false; }
+
+    // 3) Escolher a melhor missão
     if (!Object.keys(STATE.quests).length) { log('Ainda não tenho a lista de missões — recarrega a página com o script ativo.'); return rnd(60); }
     const cands = questCandidates();
     if (!cands.length) { log('Nenhuma missão elegível.'); return rnd(300); }
@@ -496,7 +531,7 @@
       }
     }
 
-    // 3) Ir para a zona certa e iniciar
+    // 4) Ir para a zona certa e iniciar
     if (pick.stage !== c.current_quest_stage) {
       const rs = await api('setCharacterStage', { stage: pick.stage });
       if (rs.error) { log('setCharacterStage: ' + rs.error); return rnd(60); }
@@ -903,52 +938,180 @@
   // ---------------------------------------------------------------------------
   let loopBusy = false;
   // ---------------------------------------------------------------------------
-  // Pás da expedição: o jogo dá pás grátis a cada 3 h (claimFreeExpeditionRevealItems).
+  // Eventos com recompensa grátis a cada 3 h. Para um evento novo do mesmo tipo,
+  // basta acrescentar uma linha a FREE_EVENTS (e o nome do pedido do jogo).
   // Hora da próxima recolha: o campo do servidor (se já o encontrei) ou a última recolha + 3 h.
   // ---------------------------------------------------------------------------
-  const SHOVEL_ACTION = 'claimFreeExpeditionRevealItems', SHOVEL_EVERY_S = 3 * 3600;
+  const FREE_EVERY_S = 3 * 3600;
+  const FREE_EVENTS = [
+    { on: 'shovels', pre: 'shovel', icon: '⛏', label: '🏖 Praia · pás grátis a cada 3 h', what: 'Pás', action: 'claimFreeExpeditionRevealItems', words: /expedition|reveal|shovel/i },
+    { on: 'mole', pre: 'mole', icon: '🐹', label: '🐹 Toupeira · recompensas grátis a cada 3 h', what: 'Toupeira', action: 'claimFreeTreasureRevealItems', words: /treasure|reveal|mole/i },
+  ];
   const hhmm = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  // Procura campos de tempo (ts_…, …time…) em objetos relacionados com a expedição
-  function findTsFields(o, path = '', depth = 0, out = []) {
+  // Procura campos de tempo (ts_…, …time…) em objetos cujo caminho combine com "words"
+  function findTsFields(o, words, path = '', depth = 0, out = []) {
     if (!o || typeof o !== 'object' || depth > 5) return out;
     for (const [k, v] of Object.entries(o)) {
       const pth = path ? path + '.' + k : k;
-      if (typeof v === 'number' && v > 1.6e9 && v < 2.2e9 && /^ts_|_ts$|time/i.test(k) && /expedition|reveal|shovel/i.test(pth)) out.push({ path: pth, key: k, v });
-      else if (v && typeof v === 'object') findTsFields(v, pth, depth + 1, out);
+      if (typeof v === 'number' && v > 1.6e9 && v < 2.2e9 && /^ts_|_ts$|time/i.test(k) && words.test(pth)) out.push({ path: pth, key: k, v });
+      else if (v && typeof v === 'object') findTsFields(v, words, pth, depth + 1, out);
     }
     return out;
   }
-  // Próxima recolha, em ms locais
-  function shovelReadyAtMs() {
-    if (STATE.shovelNextServer) return (STATE.shovelNextServer - (STATE.timeOffset || 0)) * 1000;
-    return CFG.shovelLastClaim ? CFG.shovelLastClaim + SHOVEL_EVERY_S * 1000 : 0;
+  const evNextKey = ev => ev.pre + 'NextServer';
+  function refreshFreeEventFromServer(ev, d) {
+    const learned = CFG[ev.pre + 'Ts'];
+    if (!learned) return;
+    const f = findTsFields(d, ev.words).find(x => learned.path ? x.path === learned.path : x.key === learned.key);
+    if (f) STATE[evNextKey(ev)] = learned.kind === 'next' ? f.v : f.v + FREE_EVERY_S;
   }
-  function onShovelClaimed(data, byUser) {
-    CFG.shovelLastClaim = Date.now(); CFG.shovelFails = 0;
-    // Aprender que campo do servidor diz a hora das próximas pás (só se for inequívoco)
-    const f = findTsFields(data || {}), sNow = now();
-    if (f.length) log('⛏ campos de tempo na resposta: ' + f.slice(0, 6).map(x => `${x.path}=${hhmm((x.v - (STATE.timeOffset || 0)) * 1000)}`).join(', '));
-    const next = f.filter(x => Math.abs(x.v - sNow - SHOVEL_EVERY_S) < 1800), last = f.filter(x => Math.abs(x.v - sNow) < 300);
-    if (next.length === 1) { CFG.shovelTs = { key: next[0].key, kind: 'next' }; STATE.shovelNextServer = next[0].v; }
-    else if (last.length === 1) { CFG.shovelTs = { key: last[0].key, kind: 'last' }; STATE.shovelNextServer = last[0].v + SHOVEL_EVERY_S; }
+  // Próxima recolha, em ms locais
+  function freeReadyAtMs(ev) {
+    const srv = STATE[evNextKey(ev)];
+    if (srv) return (srv - (STATE.timeOffset || 0)) * 1000;
+    const last = CFG[ev.pre + 'LastClaim'];
+    return last ? last + FREE_EVERY_S * 1000 : 0;
+  }
+  function onFreeClaimed(ev, data, byUser) {
+    CFG[ev.pre + 'LastClaim'] = Date.now(); CFG[ev.pre + 'Fails'] = 0;
+    // Aprender que campo do servidor diz a hora da próxima recolha (só se for inequívoco)
+    const f = findTsFields(data || {}, ev.words), sNow = now();
+    if (f.length) log(`${ev.icon} campos de tempo na resposta: ` + f.slice(0, 6).map(x => `${x.path}=${hhmm((x.v - (STATE.timeOffset || 0)) * 1000)}`).join(', '));
+    const next = f.filter(x => Math.abs(x.v - sNow - FREE_EVERY_S) < 1800), last = f.filter(x => Math.abs(x.v - sNow) < 300);
+    if (next.length === 1) { CFG[ev.pre + 'Ts'] = { path: next[0].path, key: next[0].key, kind: 'next' }; STATE[evNextKey(ev)] = next[0].v; }
+    else if (last.length === 1) { CFG[ev.pre + 'Ts'] = { path: last[0].path, key: last[0].key, kind: 'last' }; STATE[evNextKey(ev)] = last[0].v + FREE_EVERY_S; }
     saveCfg();
-    log(`⛏ Pás recolhidas${byUser ? ' (à mão)' : ''}. Próximas às ${hhmm(shovelReadyAtMs())}.`);
+    log(`${ev.icon} ${ev.what}: recolhido${byUser ? ' (à mão)' : ''}. Próxima às ${hhmm(freeReadyAtMs(ev))}.`);
     if (panel) renderPanel();
   }
-  async function shovelStep() {
-    const left = (shovelReadyAtMs() - Date.now()) / 1000;
+  async function freeEventStep(ev) {
+    const left = (freeReadyAtMs(ev) - Date.now()) / 1000;
     if (left > 0) return left + lateBy();
-    const r = await api(SHOVEL_ACTION, {});
-    if (!r.error) { onShovelClaimed(r.data, false); return Math.max(60, (shovelReadyAtMs() - Date.now()) / 1000) + lateBy(); }
-    CFG.shovelFails = (CFG.shovelFails || 0) + 1; saveCfg();
-    log(`⛏ Pás: o jogo recusou (${r.error}).`);
-    if (CFG.shovelFails >= 4) { CFG.shovels = false; saveCfg(); renderPanel(); log('⛏ Desliguei as pás (4 recusas seguidas — o evento terminou?). Liga outra vez no painel quando voltar.'); return 3600; }
+    const r = await api(ev.action, {});
+    if (!r.error) { onFreeClaimed(ev, r.data, false); return Math.max(60, (freeReadyAtMs(ev) - Date.now()) / 1000) + lateBy(); }
+    const fails = CFG[ev.pre + 'Fails'] = (CFG[ev.pre + 'Fails'] || 0) + 1; saveCfg();
+    log(`${ev.icon} ${ev.what}: o jogo recusou (${r.error}).`);
+    if (fails >= 4) { CFG[ev.on] = false; saveCfg(); renderPanel(); log(`${ev.icon} Desliguei «${ev.what}» (4 recusas seguidas — o evento terminou?). Liga outra vez no painel quando voltar.`); return 3600; }
     return rnd(1800); // talvez ainda não esteja pronto: tentar daqui a ~30 min
+  }
+
+  // ---------------------------------------------------------------------------
+  // Boss mundial. Sequência (vista no teu registo, 26/11):
+  //   startWorldbossAttack {worldboss_event_id, iterations:1} → ~2 min →
+  //   checkForWorldbossAttackComplete → finishWorldbossAttack {worldboss_event_id}
+  //   e, no fim do evento, claimWorldbossEventRewards (por agora fica para ti).
+  // Cada ataque é como um combate das missões: ~2 min, e depois pode-se atacar outra vez.
+  // Nunca usa o "saltar combate". Ainda por confirmar: quando se podem recolher as recompensas.
+  // ---------------------------------------------------------------------------
+  const WB = { id: 0, attack: null, doneFor: 0, manualUntil: 0, logged: {} };
+  function onWorldbossSync(id) {
+    if (id) WB.seenAt = Date.now();
+    if (id === WB.id) return;
+    if (id) log(`⚔ Boss mundial ${id} apareceu.`); else if (WB.id) log(`⚔ Boss mundial ${WB.id} já não está ativo.`);
+    WB.id = id; WB.attacks = 0; // um ataque a decorrer continua a ser terminado, mesmo que o boss acabe
+    if (panel) renderPanel();
+  }
+  function x_wbAction(action, p) { // pedidos do próprio jogo (tu a atacar à mão)
+    if (action === 'startWorldbossAttack') { WB.manualUntil = Date.now() + 150 * 1000; log('⚔ Ataque ao boss feito à mão — o script espera que esse ataque acabe (~2 min).'); }
+  }
+  // Diagnóstico: o que o servidor responde sobre o boss (curto e sem repetir)
+  function wbParts(o, path = '', depth = 0, out = []) {
+    if (!o || typeof o !== 'object' || depth > 4) return out;
+    for (const [k, v] of Object.entries(o)) {
+      const pth = path ? path + '.' + k : k;
+      if (/worldboss/i.test(k)) out.push(pth + '=' + JSON.stringify(v));
+      else if (v && typeof v === 'object') wbParts(v, pth, depth + 1, out);
+    }
+    return out;
+  }
+  function logWorldbossReply(action, j, who) {
+    const parts = j && j.error === '' ? wbParts(j.data) : [];
+    const txt = j && j.error ? 'erro ' + j.error
+      : parts.length ? parts.join(' | ').slice(0, 900)
+      : 'sem dados do boss (campos: ' + Object.keys((j && j.data) || {}).join(', ').slice(0, 200) + ')';
+    if (WB.logged[action] === txt) return; WB.logged[action] = txt;
+    log(`⚔🔎 ${action} (${who}): ${txt}`);
+  }
+  // Fim do ataque: procurar na resposta um tempo de fim nos próximos 30 min; senão ~2 min (visto no registo)
+  function wbAttackEnd(data) {
+    const sNow = now(), found = [];
+    (function walk(o, d) {
+      if (!o || typeof o !== 'object' || d > 5) return;
+      for (const [k, v] of Object.entries(o)) {
+        if (typeof v === 'number' && /^ts_.*(end|complete|finish)/i.test(k) && v > sNow && v < sNow + 1800) found.push(v);
+        else if (v && typeof v === 'object') walk(v, d + 1);
+      }
+    })(data, 0);
+    return found.length ? (Math.min(...found) - (STATE.timeOffset || 0)) * 1000 : Date.now() + 120 * 1000;
+  }
+  async function worldbossStep() {
+    const id = WB.id;
+    if (Date.now() < WB.manualUntil) return (WB.manualUntil - Date.now()) / 1000 + 5;
+    if (WB.attack) { // ataque a decorrer (termina-se sempre, mesmo que o boss já tenha acabado)
+      const aid = WB.attack.id;
+      const left = (WB.attack.endsAt - Date.now()) / 1000;
+      if (left > 0) return left + quick(); // logo a seguir ao fim
+      const c = await api('checkForWorldbossAttackComplete', {});
+      if (c.error) {
+        // ainda não acabou: voltar a ver daqui a poucos segundos (no máx. ~40 s, depois desiste)
+        if (++WB.attack.tries >= 10) { log(`⚔ Boss: o ataque não terminou (${c.error}) — desisto deste.`); WB.attack = null; return 30; }
+        return 3 + Math.random() * 2;
+      }
+      await sleep(quick() * 1000);
+      const f = await api('finishWorldbossAttack', { worldboss_event_id: aid });
+      WB.attack = null;
+      if (f.error) { log(`⚔ Boss: finishWorldbossAttack recusado (${f.error}).`); return rnd(300); }
+      WB.attacks = (WB.attacks || 0) + 1;
+      log(`⚔ Boss ${aid}: ataque ${WB.attacks} terminado.`);
+      return quick(); // como os combates das missões: dá para atacar logo outra vez
+    }
+    if (!id) return 30; // sem boss: não faz pedidos, só volta a olhar
+    if (WB.doneFor === id) return 60;
+    // Missões e boss não podem correr ao mesmo tempo: esperar que a missão em curso acabe
+    const c = STATE.character || {};
+    if (c.active_quest_id) {
+      if (!WB.questLogged) { log('⚔ Boss: há uma missão a decorrer — ataco assim que ela acabar e for recolhida.'); WB.questLogged = true; }
+      return 2 + Math.random() * 2;
+    }
+    WB.questLogged = false;
+    const r = await api('startWorldbossAttack', { worldboss_event_id: id, iterations: 1 });
+    if (r.error) {
+      if (/busy|active|running|quest|duel|training|NotYet|Cooldown/i.test(r.error)) {
+        if (!WB.busyLogged) { log(`⚔ Boss: agora não dá (${r.error}) — tento outra vez a cada ~15 s.`); WB.busyLogged = true; }
+        return 12 + Math.random() * 6;
+      }
+      log(`⚔ Boss ${id}: o jogo recusou o ataque (${r.error}) — não volto a atacar este boss.`);
+      WB.doneFor = id; return 60;
+    }
+    WB.attack = { id, endsAt: wbAttackEnd(r.data), tries: 0 }; WB.busyLogged = false;
+    log(`⚔ Boss ${id}: ataque iniciado (termina ~${hhmm(WB.attack.endsAt)}).`);
+    return (WB.attack.endsAt - Date.now()) / 1000 + quick();
+  }
+  // Há boss para atacar? (missões ficam em espera enquanto isto for verdade)
+  // Segurança: se o jogo deixar de falar no boss há 5 min, considera-se que acabou.
+  function bossActive() {
+    if (!CFG.running || !CFG.worldboss) return false;
+    if (WB.attack) return true;
+    return !!(WB.id && WB.doneFor !== WB.id && Date.now() - (WB.seenAt || 0) < 5 * 60 * 1000);
+  }
+  // Pausas do boss: sempre curtas (1–3 s), sem distrações — um ciclo inteiro fica abaixo de ~2:10
+  const quick = () => 1 + Math.random() * 2;
+  // O boss tem o seu próprio ciclo, para não esperar pelas missões/treinos/esconderijo
+  let wbLoopOn = false;
+  async function worldbossLoop() {
+    if (wbLoopOn) return; wbLoopOn = true;
+    for (;;) {
+      let wait = 5;
+      try {
+        if (CFG.running && CFG.worldboss && STATE.base && !STATE.sessionPaused) wait = await worldbossStep();
+      } catch (e) { log('Erro boss: ' + e.message); wait = 30; }
+      await sleep(Math.max(1, wait) * 1000);
+    }
   }
 
   async function loop() {
     if (loopBusy) return; loopBusy = true;
-    let nextQ = 0, nextT = 0, nextH = 0, nextR = 0, nextF = 0, nextS = 0;
+    let nextQ = 0, nextT = 0, nextH = 0, nextR = 0, nextF = 0; const nextEv = {};
     try {
       while (CFG.running) {
         if (maybeReloadOnLogout()) break;
@@ -958,17 +1121,19 @@
         if (CFG.hideout && t >= nextH) { try { nextH = Date.now() / 1000 + await hideoutStep(); } catch (e) { log('Erro esconderijo: ' + e.message); nextH = t + 60; } }
         if (CFG.hideout && CFG.hideoutProduce && t >= nextF) { try { nextF = Date.now() / 1000 + await factoryStep(); } catch (e) { log('Erro fábrica: ' + e.message); nextF = t + 60; } }
         if (CFG.hideoutAutoCollect && (t >= nextR || STATE.forceRooms)) { STATE.forceRooms = false; try { nextR = Date.now() / 1000 + await hideoutRoomsStep(); } catch (e) { log('Erro salas: ' + e.message); nextR = t + 60; } }
-        if (CFG.shovels && t >= nextS) { try { nextS = Date.now() / 1000 + await shovelStep(); } catch (e) { log('Erro pás: ' + e.message); nextS = t + 300; } }
+        for (const ev of FREE_EVENTS) if (CFG[ev.on] && t >= (nextEv[ev.pre] || 0)) {
+          try { nextEv[ev.pre] = Date.now() / 1000 + await freeEventStep(ev); } catch (e) { log(`Erro ${ev.what}: ` + e.message); nextEv[ev.pre] = t + 300; }
+        }
         // Quando há algo pronto para já, a pausa entre ações é a "pausa humana" (minDelay–maxDelay).
         // Quando está tudo à espera (missão a decorrer, cooldown…), espera até à próxima ação,
         // mas volta a verificar pelo menos a cada 30 s.
-        const wakeAt = Math.min(CFG.quests ? nextQ : Infinity, CFG.trainings ? nextT : Infinity, CFG.hideout ? nextH : Infinity, CFG.hideoutAutoCollect ? nextR : Infinity, (CFG.hideout && CFG.hideoutProduce) ? nextF : Infinity, CFG.shovels ? nextS : Infinity, Date.now() / 1000 + 30);
+        const wakeAt = Math.min(CFG.quests ? nextQ : Infinity, CFG.trainings ? nextT : Infinity, CFG.hideout ? nextH : Infinity, CFG.hideoutAutoCollect ? nextR : Infinity, (CFG.hideout && CFG.hideoutProduce) ? nextF : Infinity, ...FREE_EVENTS.map(ev => CFG[ev.on] ? (nextEv[ev.pre] || 0) : Infinity), Date.now() / 1000 + 30);
         const wait = Math.max(0.5, wakeAt - Date.now() / 1000);
         status(`Próxima verificação em ${Math.round(wait)} s`);
         await sleep(wait * 1000);
         if (CFG.running) await humanPause(); // espaçamento aleatório minDelay–maxDelay entre ações
       }
-    } finally { loopBusy = false; status('Parado'); }
+    } finally { loopBusy = false; if (!STATE.sessionPaused) status('Parado'); }
   }
 
   // ---------------------------------------------------------------------------
@@ -1032,8 +1197,10 @@
         <div style="margin:5px 0 0 20px;color:#7d828b;font-size:10px">Gasta a energia toda; a 0 e com a missão a decorrer, resgata 1 cupão de 1 energia para as missões seguintes custarem 1.</div>`)}
 
       ${card(`<div style="font-weight:600;color:#d9a86c;margin-bottom:6px">🎉 Eventos</div>
-        ${sub('shovels', '🏖 Praia · pás grátis a cada 3 h')}
-        <div style="margin:5px 0 0 20px;color:#7d828b;font-size:10px">${shovelReadyAtMs() ? (shovelReadyAtMs() <= Date.now() ? 'Prontas agora.' : 'Próximas às ' + hhmm(shovelReadyAtMs()) + '.') : 'Ainda não sei quando — recolhe uma vez à mão.'}${CFG.shovelTs ? ' (hora do servidor)' : ''}</div>`)}
+        ${sub('worldboss', '⚔ Boss mundial · atacar quando aparece')}
+        <div style="margin:3px 0 6px 20px;color:#7d828b;font-size:10px">${WB.id ? `Boss ${WB.id} ativo${WB.attack ? ' — ataque a decorrer' : WB.doneFor === WB.id ? ' — já não dá para atacar mais' : ''}.` : 'Nenhum boss ativo agora.'} As recompensas no fim do evento ficam para ti, por agora.</div>
+        ${FREE_EVENTS.map(ev => { const at = freeReadyAtMs(ev); return `${sub(ev.on, ev.label)}
+        <div style="margin:3px 0 6px 20px;color:#7d828b;font-size:10px">${at ? (at <= Date.now() ? 'Pronto agora.' : 'Próxima recolha às ' + hhmm(at) + '.') : 'Ainda não sei quando — recolhe uma vez à mão.'}${CFG[ev.pre + 'Ts'] ? ' (hora do servidor)' : ''}</div>`; }).join('')}`)}
 
       ${card(`${head('hideout', '🏠 Atacar esconderijos', '#9ec5f0')}
         ${sub('hideoutProduce', 'Produzir e recolher robôs sozinho')}
